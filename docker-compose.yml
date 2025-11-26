@@ -1,0 +1,154 @@
+services:
+  # ============ ZOOKEEPER ============
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.8.0
+    hostname: zookeeper
+    container_name: zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_SERVER_ID: 1
+      ZOOKEEPER_SERVERS: zookeeper:2888:3888
+
+  # ============ SCRAM CREDENTIALS INIT (runs before Kafka) ============
+  scram-init:
+    image: confluentinc/cp-kafka:7.8.0
+    container_name: scram-init
+    depends_on:
+      - zookeeper
+    entrypoint: /bin/sh
+    command: |
+      -c '
+      echo "Waiting for Zookeeper..."
+      cub zk-ready zookeeper:2181 60
+      
+      echo "Creating kafka_admin SCRAM credentials in Zookeeper..."
+      kafka-configs --zookeeper zookeeper:2181 --alter --add-config "SCRAM-SHA-512=[password=kafka_admin_password]" --entity-type users --entity-name kafka_admin
+      
+      echo "SCRAM credentials initialized!"
+      '
+
+  # ============ KAFKA BROKER ============
+  kafka:
+    image: confluentinc/cp-kafka:7.8.0
+    hostname: kafka
+    container_name: kafka
+    ports:
+      - "9093:9092"        # EXTERNAL (host machine)
+      - "29092:29092"       # DOCKER
+      - "19092:19092"       # INTERNAL
+    depends_on:
+      scram-init:
+        condition: service_completed_successfully
+    environment:
+      # ===== Listeners =====
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:SASL_PLAINTEXT,EXTERNAL:SASL_PLAINTEXT,DOCKER:SASL_PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://kafka:19092,EXTERNAL://0.0.0.0:9092,DOCKER://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,EXTERNAL://localhost:9093,DOCKER://kafka:29092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+
+      # ===== SASL Configuration =====
+      KAFKA_SASL_MECHANISM: SCRAM-SHA-512
+      KAFKA_SASL_ENABLED_MECHANISMS: SCRAM-SHA-512
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: SCRAM-SHA-512
+      
+      # ===== CRITICAL FIX: Pass JAAS config via JVM Performance Opts =====
+      # KAFKA_OPTS is often overwritten by Confluent's startup script.
+      # KAFKA_JVM_PERFORMANCE_OPTS is reliably appended to the Java command.
+      KAFKA_JVM_PERFORMANCE_OPTS: "-server -XX:+UseG1GC -Djava.security.auth.login.config=/etc/kafka/kafka_server_jaas.conf -Dzookeeper.sasl.client=false"
+      KAFKA_OPTS: "-Dzookeeper.sasl.client=false"
+
+      # ===== Core Kafka Config =====
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_BROKER_ID: 1
+      KAFKA_LOG4J_LOGGERS: "kafka.controller=INFO,kafka.producer.async.DefaultEventHandler=INFO,state.change.logger=INFO"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTHORIZER_CLASS_NAME: kafka.security.authorizer.AclAuthorizer
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+      KAFKA_SUPER_USERS: "User:kafka_admin"
+
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092", "--command-config", "/tmp/admin.properties"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    volumes:
+      - ./admin.properties:/tmp/admin.properties:ro
+      - ./kafka_server_jaas.conf:/etc/kafka/kafka_server_jaas.conf:ro
+
+  # ============ INIT CONTAINER =====
+  kafka-init:
+    image: confluentinc/cp-kafka:7.8.0
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: ignored
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+    entrypoint: /bin/sh
+    command: |
+      -c '
+      echo "Waiting for Kafka..."
+      sleep 5
+      
+      # Create SCRAM users in Zookeeper
+      echo "Creating kafka_admin user..."
+      kafka-configs --bootstrap-server kafka:29092 --command-config /tmp/admin.properties --alter --entity-type users --entity-name kafka_admin --add-config "SCRAM-SHA-512=[password=kafka_admin_password]"
+      
+      echo "Creating kafdrop_user user..."
+      kafka-configs --bootstrap-server kafka:29092 --command-config /tmp/admin.properties --alter --entity-type users --entity-name kafdrop_user --add-config "SCRAM-SHA-512=[password=kafdrop_password]"
+      
+      echo "Creating app_user user..."
+      kafka-configs --bootstrap-server kafka:29092 --command-config /tmp/admin.properties --alter --entity-type users --entity-name app_user --add-config "SCRAM-SHA-512=[password=app_password]"
+      
+      # Create test topic
+      echo "Creating test-topic..."
+      kafka-topics --bootstrap-server kafka:29092 --command-config /tmp/admin.properties --create --topic test-topic --partitions 1 --replication-factor 1 --if-not-exists
+      
+      # Set ACLs for Kafdrop user
+      echo "Setting ACLs for kafdrop_user..."
+      kafka-acls --bootstrap-server kafka:29092 --command-config /tmp/admin.properties --add --allow-principal User:kafdrop_user --operation All --topic "*" --group "*"
+      
+      echo "Kafka initialization completed!"
+      '
+    volumes:
+      - ./admin.properties:/tmp/admin.properties:ro
+
+  # ============ KAFDROP UI ============
+  kafdrop:
+    image: obsidiandynamics/kafdrop:latest
+    container_name: kafdrop
+    restart: unless-stopped
+    expose:
+      - "9000"
+    environment:
+      KAFKA_BROKERCONNECT: "kafka:29092"
+      KAFKA_PROPERTIES_FILE: "/etc/kafdrop/kafdrop.properties"
+      SERVER_PORT: 9000
+      JVM_OPTS: "-Xms64M -Xmx128M"
+    volumes:
+      - ./kafdrop.properties:/etc/kafdrop/kafdrop.properties:ro
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  # ============ NGINX (auth proxy for Kafdrop) ============
+  nginx:
+    image: nginx:alpine
+    container_name: nginx-kafdrop
+    restart: unless-stopped
+    ports:
+      - "9000:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./.htpasswd:/etc/nginx/.htpasswd:ro
+    depends_on:
+      - kafdrop
+
+volumes:
+  zk-data:
+  kafka-data:
